@@ -415,17 +415,23 @@ class Bot:
             log.info("blocked %s %s x%d @ %.3f: %s", intent.action, intent.outcome, intent.count, intent.price, blocked)
             return
         if one_shot and intent.action == "buy":
-            self.entry_done = True
             limit = maker_bid(intent.outcome, quote) if self.cfg.strategy.entry == "maker" else None
-            self.ledger.entry_signal(intent.ticker, intent.outcome, intent.count, intent.price, limit)
             if self.cfg.strategy.entry == "maker":
+                # Don't burn the one entry on an empty book. A bid often shows up
+                # a few seconds into the window; keep trying until the entry period ends.
                 if limit is None or limit <= 0:
-                    log.info("no bid to join for %s; skipping", intent.outcome)
+                    log.info("%sno bid to join for %s yet; trying again this window", self.tag, intent.outcome)
                     return
                 n = int(min(intent.count, self.cfg.risk.max_dollars_per_window // limit))
+                if n <= 0:
+                    return
+                self.entry_done = True
+                self.ledger.entry_signal(intent.ticker, intent.outcome, intent.count, intent.price, limit)
                 self.resting = (OrderIntent(intent.ticker, intent.outcome, "buy", n, limit, intent.reason), now)
                 log.info("%s[paper] resting maker bid: buy %s x%d @ %.3f (ask %.3f)", self.tag, intent.outcome, n, limit, intent.price)
                 return
+            self.entry_done = True
+            self.ledger.entry_signal(intent.ticker, intent.outcome, intent.count, intent.price, None)
         try:
             fill = await self.executor.execute(intent, quote)
         except Exception as ex:

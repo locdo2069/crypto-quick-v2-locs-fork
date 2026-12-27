@@ -128,3 +128,17 @@ def test_restart_rebuilds_the_same_balance_and_never_resets(env):
     assert json.loads((env / v2bal.STATE).read_text())["start_ts"] == pytest.approx(now - 86400 * 2)
     assert before == pytest.approx((255.0, 235.0))
     assert (w2.balance(), w2.available()) == pytest.approx(before)
+
+
+def test_empty_book_does_not_burn_the_entry_then_a_bid_rests(env):
+    now = time.time()
+    w, (b,) = make(start=now - 10)
+    ticker = "KXDOGE15M-26DEC262245-45"
+    window(b, ticker, now)
+    empty = Quote(yes_bid=None, yes_bid_size=0, no_bid=None, no_bid_size=0, ts=now)
+    asyncio.run(b._act(OrderIntent(ticker, "no", "buy", 48, 0.52, "r"), empty, b.position, None, 800, now))
+    assert b.resting is None and not b.entry_done
+    asyncio.run(b._act(OrderIntent(ticker, "no", "buy", 48, 0.52, "r"), book(), b.position, None, 790, now + 1))
+    assert b.entry_done and b.resting is not None
+    assert b.resting[0].count == 48 and b.resting[0].price == pytest.approx(0.48)
+    assert w.available() == pytest.approx(250 - 48 * 0.48)

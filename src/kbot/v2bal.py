@@ -40,8 +40,11 @@ def load_start(path: str = STATE, amount: float = 250.0, now: float | None = Non
         d = json.loads(p.read_text())
         return float(d["start_ts"]), float(d["start_balance"])
     start = time.time() if now is None else now
-    p.write_text(json.dumps({"start_ts": start, "start_balance": amount,
-                             "note": "Crypto Quick v2 paper balance; delete nothing here, it is the start of the count"}))
+    payload = json.dumps({"start_ts": start, "start_balance": amount,
+                          "note": "Crypto Quick v2 paper balance; delete nothing here, it is the start of the count"})
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(payload)
+    os.replace(tmp, p)
     return start, amount
 
 
@@ -152,7 +155,10 @@ async def amain() -> None:
         finally:
             await b.close()
 
-    await asyncio.gather(*(one(i, b) for i, b in enumerate(bots)), return_exceptions=True)
+    results = await asyncio.gather(*(one(i, b) for i, b in enumerate(bots)), return_exceptions=True)
+    for b, result in zip(bots, results):
+        if isinstance(result, Exception):
+            log.error("%sstopped", b.tag, exc_info=result)
 
 
 def main() -> None:

@@ -38,13 +38,21 @@ CREATE TABLE IF NOT EXISTS checks (
 );
 CREATE TABLE IF NOT EXISTS events (ts REAL, level TEXT, message TEXT);
 CREATE INDEX IF NOT EXISTS signals_ticker ON signals(ticker);
+CREATE INDEX IF NOT EXISTS fills_ticker_ts ON fills(ticker, ts);
+CREATE INDEX IF NOT EXISTS fills_action_ts ON fills(action, ts);
+CREATE INDEX IF NOT EXISTS settlements_ts ON settlements(ts);
 """
 
 
 class Ledger:
     def __init__(self, path: str) -> None:
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=5.0)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(SCHEMA)
+        # One signal row a second per coin grows forever; keep two days.
+        self.db.execute("DELETE FROM signals WHERE ts < ?", (time.time() - 2 * 86400,))
         self.db.commit()
 
     def signal(self, **row) -> None:

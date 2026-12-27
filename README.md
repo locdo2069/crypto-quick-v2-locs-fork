@@ -53,7 +53,7 @@ The bot's window prints each check, bid, fill and settlement, with the balance a
 
     .venv\Scripts\python show_results.py      (Mac/Linux: .venv/bin/python show_results.py)
 
-prints won-lost and profit per coin, the total and the balance.
+prints won-lost and profit per coin, the total and the balance. Those numbers are the same ones the bot uses: only bets placed since `v2_balance.json`, with the fee included in open bets. Older rows still in the databases are not added in.
 
 ## Settings
 
