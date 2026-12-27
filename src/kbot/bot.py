@@ -216,9 +216,9 @@ class Bot:
             log.warning("15-minute candle lookup failed: %s", e)
             return
         if len(closes) < 26:
-            # A short or empty reply is a data miss, not "no move". Treating it
-            # as a finished check would skip the only entry this window.
-            log.warning("%s15-minute history for %s is only %d bars; trying again",
+            # The candle that just closed is often missing for a few seconds.
+            # Do not store "no move"; the next check can still bid this window.
+            log.warning("%s15m candle through the open of %s is not ready (%d bars); trying again",
                         self.tag, self.market.ticker, len(closes))
             return
         st = self.cfg.strategy

@@ -11,6 +11,7 @@ from kbot import config as config_mod
 from kbot import v2bal
 from kbot.config import StrategyConfig
 from kbot.models import Market, OrderIntent, Quote
+from kbot.feeds import completed_closes
 from kbot.signal import decide_trend
 
 
@@ -170,6 +171,21 @@ def test_bid_outside_the_price_band_is_not_rested(env):
     asyncio.run(b._act(OrderIntent(ticker, "no", "buy", 48, 0.30, "r"), q, b.position, None, 800, now))
     assert b.resting is None and not b.entry_done
     assert w.available() == pytest.approx(250)
+
+
+def test_a_missing_boundary_candle_is_not_a_finished_check():
+    end = 1_700_000_000 // 900 * 900
+
+    def row(start, close):
+        return [start, close, close, close, close, 1]
+
+    ready = [row(end - 900 * (i + 1), 100 - i) for i in range(30)]
+    closes = completed_closes(ready, end)
+    assert closes[-1] == 100 and len(closes) == 30
+    stale = [r for r in ready if r[0] != end - 900]
+    assert completed_closes(stale, end) == []
+    forming = ready + [row(end, 50)]  # the new window's candle has not closed
+    assert completed_closes(forming, end)[-1] == 100
 
 
 def test_short_candle_history_does_not_lock_the_window(env, monkeypatch):

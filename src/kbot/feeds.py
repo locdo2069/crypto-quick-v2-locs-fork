@@ -167,6 +167,20 @@ _coinbase_hub = _CoinbaseHub()
 CANDLES_15M = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
 
 
+def completed_closes(rows: list, end: int) -> list[float]:
+    """Closes of candles that finished at or before `end`, oldest first.
+
+    The newest candle must be the one that ends at `end`. If Coinbase has not
+    published it yet, return nothing so the caller retries instead of judging
+    the previous quarter-hour and keeping that answer.
+    """
+    closed = [row for row in rows if isinstance(row, list) and len(row) >= 5 and int(row[0]) + 900 <= end]
+    closed.sort(key=lambda row: int(row[0]))
+    if not closed or int(closed[-1][0]) + 900 < end:
+        return []
+    return [float(row[4]) for row in closed]
+
+
 async def closes_15m_before(http: httpx.AsyncClient, open_ts: float, count: int = 40,
                             product: str = "BTC-USD") -> list[float]:
     """Completed Coinbase 15-minute closes ending at `open_ts`, oldest first."""
@@ -178,8 +192,7 @@ async def closes_15m_before(http: httpx.AsyncClient, open_ts: float, count: int 
         "end": datetime.fromtimestamp(end, timezone.utc).isoformat(),
     })
     r.raise_for_status()
-    rows = [row for row in r.json() if int(row[0]) + 900 <= end]  # [time, low, high, open, close, vol]
-    return [float(row[4]) for row in sorted(rows, key=lambda x: x[0])]
+    return completed_closes(r.json(), end)
 
 
 class SpotFeed:
