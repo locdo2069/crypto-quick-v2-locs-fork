@@ -70,7 +70,10 @@ async def amain() -> None:
         finally:
             await b.close()
 
-    await asyncio.gather(*(one(i, b) for i, b in enumerate(bots)), return_exceptions=True)
+    results = await asyncio.gather(*(one(i, b) for i, b in enumerate(bots)), return_exceptions=True)
+    for b, result in zip(bots, results):
+        if isinstance(result, Exception):
+            log.error("%sstopped", b.tag, exc_info=result)
 
 
 def main() -> None:

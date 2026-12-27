@@ -3,9 +3,10 @@
 BRTI itself isn't freely streamed, so we use exchange prices as a proxy.
 
 Coinbase is the primary source, read from its public WebSocket `matches`
-feed (median delay ~6 ms). Its REST ticker is CDN-cached and can be 0.5-2 s
-stale, which is enough to manufacture fake "edges" against Kalshi, so REST is
-only a fallback. Kraken and Bitstamp REST prices act as a sanity check.
+feed (median delay ~6 ms). One process shares a single socket across every
+coin. Its REST ticker is CDN-cached and can be 0.5-2 s stale, which is enough
+to manufacture fake "edges" against Kalshi, so REST is only a fallback.
+Kraken and Bitstamp REST prices act as a sanity check for Bitcoin.
 """
 
 from __future__ import annotations
@@ -58,28 +59,21 @@ def combine(stream_price: float | None, stream_age: float, rest: dict[str, float
 
 
 class CoinbaseStream:
-    """Keeps the latest trade price (BTC-USD unless told otherwise) from Coinbase's public feed."""
+    """Latest trade price for one product, fed by the shared Coinbase socket."""
 
     def __init__(self, product: str = "BTC-USD") -> None:
         self.product = product
         self.price: float | None = None
         self.ts: float = 0.0
-        self._task: asyncio.Task | None = None
 
     def age(self, now: float | None = None) -> float:
         return float("inf") if self.price is None else (now or time.time()) - self.ts
 
     def start(self) -> None:
-        if self._task is None:
-            self._task = asyncio.create_task(self._run())
+        _coinbase_hub.watch(self)
 
     async def stop(self) -> None:
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except (asyncio.CancelledError, Exception):
-                pass
+        _coinbase_hub.unwatch(self)
 
     def handle(self, raw: str | bytes) -> None:
         msg = json.loads(raw)
@@ -87,26 +81,88 @@ class CoinbaseStream:
             self.price = float(msg["price"])
             self.ts = time.time()
 
+
+class _CoinbaseHub:
+    """One public Coinbase websocket for every coin this process watches."""
+
+    def __init__(self) -> None:
+        self._subs: dict[str, list[CoinbaseStream]] = {}
+        self._task: asyncio.Task | None = None
+
+    def watch(self, stream: CoinbaseStream) -> None:
+        group = self._subs.setdefault(stream.product, [])
+        if stream not in group:
+            group.append(stream)
+        task = self._task
+        if task is None or task.done():
+            self._task = asyncio.create_task(self._run())
+
+    def unwatch(self, stream: CoinbaseStream) -> None:
+        group = self._subs.get(stream.product)
+        if not group or stream not in group:
+            return
+        group.remove(stream)
+        if not group:
+            self._subs.pop(stream.product, None)
+
+    def _apply(self, raw: str | bytes) -> None:
+        try:
+            msg = json.loads(raw)
+            if msg.get("type") not in ("match", "last_match"):
+                return
+            group = self._subs.get(msg.get("product_id"))
+            if not group:
+                return
+            price = float(msg["price"])
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            return
+        ts = time.time()
+        for stream in group:
+            stream.price = price
+            stream.ts = ts
+
     async def _run(self) -> None:
         import websockets
 
         backoff = 1.0
-        sub = {"type": "subscribe", "product_ids": [self.product], "channels": ["matches"]}
-        while True:
-            try:
-                async with websockets.connect(COINBASE_WS, ping_interval=20, max_size=2**20) as ws:
-                    await ws.send(json.dumps(sub))
-                    log.info("coinbase stream connected")
-                    backoff = 1.0
-                    async for raw in ws:
-                        self.handle(raw)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                log.warning("coinbase stream dropped (%s); reconnecting in %.0fs", e, backoff)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 30.0)
+        try:
+            while self._subs:
+                try:
+                    async with websockets.connect(COINBASE_WS, ping_interval=20, max_size=2**20) as ws:
+                        subscribed: set[str] = set()
+                        log.info("coinbase stream connected")
+                        backoff = 1.0
+                        while self._subs:
+                            new = [p for p in self._subs if p not in subscribed]
+                            if new:
+                                await ws.send(json.dumps({
+                                    "type": "subscribe", "product_ids": new, "channels": ["matches"],
+                                }))
+                                subscribed.update(new)
+                                log.info("coinbase stream watching %s", ", ".join(sorted(subscribed)))
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                            except asyncio.TimeoutError:
+                                continue
+                            self._apply(raw)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    if not self._subs:
+                        break
+                    log.warning("coinbase stream dropped (%s); reconnecting in %.0fs", e, backoff)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 30.0)
+        finally:
+            # A coin can subscribe in the gap between "nothing left" and this
+            # task actually finishing. Restart instead of dropping that coin.
+            if self._task is asyncio.current_task():
+                self._task = None
+            if self._subs and self._task is None:
+                self._task = asyncio.create_task(self._run())
 
+
+_coinbase_hub = _CoinbaseHub()
 
 CANDLES_15M = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
 
