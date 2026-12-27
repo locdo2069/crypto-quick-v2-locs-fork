@@ -19,15 +19,17 @@ import asyncio
 import json
 import logging
 import os
+import signal as os_signal
 import sqlite3
 import time
 from pathlib import Path
 
 from . import config as config_mod
 from .bot import Bot
+from .fees import taker_fee
 from .models import OrderIntent
 from .multi import coin_config, parse_coins
-from .signal import maker_bid
+from .signal import maker_bid, whole_contracts
 
 log = logging.getLogger("kbot.v2bal")
 
@@ -86,7 +88,7 @@ class Wallet:
 
 
 class BalanceBot(Bot):
-    """Crypto Quick's Bot; the only change is that a new bid is cut to what the shared balance can pay for."""
+    """Crypto Quick's Bot; the only change is that a new bet is cut to what the shared balance can pay for."""
 
     def __init__(self, cfg, wallet: Wallet) -> None:
         super().__init__(cfg)
@@ -94,14 +96,19 @@ class BalanceBot(Bot):
         wallet.bots.append(self)
 
     async def _act(self, intent, quote, pos, fair_p, secs_left, now) -> None:
-        # Same conditions under which Bot._act would place a new maker bid (no await before it sets self.resting,
-        # so two coins can never spend the same money).
-        if (intent is not None and intent.action == "buy" and self.cfg.strategy.entry == "maker"
-                and not self.entry_done and not self.resting):
-            limit = maker_bid(intent.outcome, quote)
+        # Same conditions under which Bot._act would bet (nothing in it really waits before the bid or fill is
+        # recorded, so two coins can never spend the same money).
+        one_shot = self.cfg.strategy.mode in ("trend", "reversal")
+        if intent is not None and intent.action == "buy" and not (one_shot and (self.entry_done or self.resting)):
+            maker = one_shot and self.cfg.strategy.entry == "maker"
+            limit = maker_bid(intent.outcome, quote) if maker else intent.price
             if limit and limit > 0:
                 avail = self.wallet.available()
-                afford = int(max(0.0, avail) // limit + 1e-9)
+                afford = whole_contracts(avail, limit)
+                if not maker:  # buying at the ask also costs a fee
+                    afford = min(afford, intent.count)
+                    while afford > 0 and afford * limit + taker_fee(limit, afford) > avail + 1e-9:
+                        afford -= 1
                 if afford < 1:
                     if getattr(self, "_balance_logged", None) != intent.ticker:
                         self._balance_logged = intent.ticker
@@ -111,7 +118,7 @@ class BalanceBot(Bot):
                                                   f"available {avail:.2f}")
                     # Bot._act would also check a fill on an old bid first; there is none (not self.resting).
                     return
-                want = int(min(intent.count, self.cfg.risk.max_dollars_per_window // limit))
+                want = min(intent.count, whole_contracts(self.cfg.risk.max_dollars_per_window, limit))
                 if afford < want:
                     log.info("%sbalance: bid for %s cut from %d to %d contracts, $%.2f available", self.tag,
                              intent.ticker, want, afford, avail)
@@ -149,23 +156,41 @@ async def amain() -> None:
              time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_ts)), wallet.describe(),
              ", ".join(b.cfg.db_path for b in bots))
 
+    loop, signals = asyncio.get_running_loop(), (os_signal.SIGINT, os_signal.SIGTERM)
+
+    def stop() -> None:
+        log.info("stopping; open bets are saved and settle after the next start")
+        for b in bots:
+            b.stop()
+        for s in signals:  # a second Ctrl+C stops at once
+            loop.remove_signal_handler(s)
+
+    for s in signals:
+        try:
+            loop.add_signal_handler(s, stop)
+        except NotImplementedError:  # Windows: main() catches Ctrl+C instead
+            pass
+
     async def one(i: int, b: Bot) -> None:
         await asyncio.sleep(i * 0.13)  # stagger the coins' requests
         try:
             await b.run()
+        except Exception as ex:  # say so now, not when every other coin has finished too
+            log.error("%sstopped by an error; the other coins carry on. Restart the bot to bring it back.",
+                      b.tag, exc_info=ex)
         finally:
             await b.close()
 
-    results = await asyncio.gather(*(one(i, b) for i, b in enumerate(bots)), return_exceptions=True)
-    for b, result in zip(bots, results):
-        if isinstance(result, Exception):
-            log.error("%sstopped", b.tag, exc_info=result)
+    await asyncio.gather(*(one(i, b) for i, b in enumerate(bots)), return_exceptions=True)
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    asyncio.run(amain())
+    try:
+        asyncio.run(amain())
+    except KeyboardInterrupt:
+        log.info("stopped")
 
 
 if __name__ == "__main__":

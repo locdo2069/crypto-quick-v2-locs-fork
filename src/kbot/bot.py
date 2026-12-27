@@ -17,6 +17,8 @@ import signal as os_signal
 import time
 from datetime import datetime, timezone
 
+import httpx
+
 from . import config as config_mod
 from .config import Config
 from .executor import KalshiExecutor, PaperExecutor
@@ -29,7 +31,7 @@ from .livebook import CHECK_EVERY, LiveBook
 from .models import Fill, Market, OrderIntent, Position
 from .risk import RiskManager
 from .crowd import flow_from_trades
-from .signal import decide, decide_trend, entry_edges, maker_bid, maker_filled, move_sizes, reversal_side, vol_ratio
+from .signal import decide, decide_trend, entry_edges, maker_bid, maker_filled, move_sizes, reversal_side, vol_ratio, whole_contracts
 from .swing import SwingConfig, SwingState, decide_swing
 from .vol import EwmaVol
 
@@ -68,6 +70,8 @@ class Bot:
         self.entry_done = False  # trend/reversal: one entry attempt per window
         self.crowd_done: set[int] = set()  # crowd snapshots taken this window (secs in)
         self._tasks: set[asyncio.Task] = set()
+        self._fails, self._fail_kind = 0, None  # ticks failed in a row, and with which error
+        self._last_prune = time.time()
         day_start = calendar.timegm(time.strptime(time.strftime("%Y-%m-%d", time.gmtime()), "%Y-%m-%d"))
         self.risk.daily_pnl = self.ledger.pnl_since(day_start, cfg.mode)
 
@@ -206,7 +210,11 @@ class Bot:
 
     async def update_reversal_side(self, now: float, quote) -> None:
         """Reversal mode: once per window, check for a big move to fade."""
-        if self.prev_result is not None or not self.market or now - self._last_prev_check < 3:
+        if self.prev_result is not None or not self.market:
+            return
+        # After the entry period the answer is only kept for the records, so there is no hurry.
+        late = now - self.market.open_time.timestamp() > self.cfg.strategy.trend_entry_secs
+        if now - self._last_prev_check < (60 if late else 3):
             return
         self._last_prev_check = now
         try:
@@ -331,7 +339,8 @@ class Bot:
             left = end - time.monotonic()
             if left <= 0:
                 return
-            busy = self.live and self.live.ready and (self.resting or (self.position and self.position.count > 0))
+            can_sell = self.cfg.strategy.mode == "swing" and self.position and self.position.count > 0
+            busy = self.live and self.live.ready and (self.resting or can_sell)
             if not busy:
                 try:
                     await asyncio.wait_for(self._stop.wait(), left)
@@ -350,6 +359,44 @@ class Bot:
                 await asyncio.sleep(max(0.0, end - time.monotonic()))
                 return
             await asyncio.sleep(0.05)  # at most about 20 looks a second
+
+    def poll_delay(self, now: float) -> float:
+        """Seconds until the next full tick.
+
+        Trend and reversal make one decision a window and hold to the result, so
+        most of a window needs no fresh prices. Full speed stays on while a bet is
+        possible, a bid is waiting, a bet waits for its result (it frees money for
+        the other coins), and in the final minute (the fair-value log averages it).
+        """
+        poll, idle = self.cfg.poll_secs, min(self.cfg.idle_poll_secs, self.vol.max_gap)
+        m, st = self.market, self.cfg.strategy
+        if idle <= poll or st.mode not in ("trend", "reversal") or m is None or self.resting:
+            return poll
+        if any(p.trades for _, p in self.pending_settle):
+            return poll
+        entry_over = now - m.open_time.timestamp() > st.trend_entry_secs
+        if not (self.entry_done or self.prev_result == "none" or entry_over):
+            return poll
+        left = min(idle, m.close_time.timestamp() - SETTLE_WINDOW_SECS - now)
+        return max(1, int(left / poll + 1e-9)) * poll  # whole steps, so ticks keep their rhythm
+
+    def _tick_failed(self, ex: Exception) -> None:
+        """Log a failed tick: at once when it is new, then about once a minute while it lasts."""
+        kind = type(ex)
+        self._fails = self._fails + 1 if kind is self._fail_kind else 1
+        self._fail_kind = kind
+        if self._fails % 60 != 1:
+            return
+        if isinstance(ex, httpx.HTTPError):  # connection trouble: the traceback says nothing more
+            log.warning("%scan't get prices (%s: %s); still trying", self.tag, kind.__name__, ex)
+        else:
+            log.error("%stick failed: %s", self.tag, ex, exc_info=ex)
+        self.ledger.event("error", f"tick failed: {kind.__name__}: {ex}")
+
+    def _tick_ok(self) -> None:
+        if self._fails:
+            log.info("%sworking again after %d failed checks", self.tag, self._fails)
+            self._fails, self._fail_kind = 0, None
 
     # ---- one tick ----
 
@@ -437,16 +484,17 @@ class Bot:
         if not self.resting:
             return
         bid, placed = self.resting
-        if maker_filled(bid.outcome, bid.price, quote):
+        # Expiry first: after an outage or a sleeping computer, the bid was gone before this price appeared.
+        if now - placed > self.cfg.strategy.maker_wait_secs:
+            log.info("%smaker bid %s @ %.3f not filled in %ds; skipping this window",
+                     self.tag, bid.outcome, bid.price, self.cfg.strategy.maker_wait_secs)
+            self.resting = None
+        elif maker_filled(bid.outcome, bid.price, quote):
             fill = Fill(bid.ticker, bid.outcome, "buy", float(bid.count), bid.price, 0.0, "paper-maker")
             pos.apply(fill)
             self.ledger.fill(self.cfg.mode, fill, bid.reason + " (maker)")
             self.ledger.entry_filled(bid.ticker)
             log.info("%s[paper] maker bid filled: buy %s x%d @ %.3f, no fee", self.tag, bid.outcome, bid.count, bid.price)
-            self.resting = None
-        elif now - placed > self.cfg.strategy.maker_wait_secs:
-            log.info("maker bid %s @ %.3f not filled in %ds; skipping this window",
-                     bid.outcome, bid.price, self.cfg.strategy.maker_wait_secs)
             self.resting = None
 
     async def _act(self, intent, quote, pos, fair_p, secs_left, now) -> None:
@@ -479,7 +527,7 @@ class Bot:
                         log.info("%sbid %.3f for %s is outside %.2f-%.2f; trying again this window",
                                  self.tag, limit, intent.outcome, band_lo, band_hi)
                     return
-                n = int(min(intent.count, self.cfg.risk.max_dollars_per_window // limit))
+                n = min(intent.count, whole_contracts(self.cfg.risk.max_dollars_per_window, limit))
                 if n <= 0:
                     return
                 self.entry_done = True
@@ -515,19 +563,23 @@ class Bot:
             start = time.monotonic()
             try:
                 await self.tick()
+                if self.market:  # without one, a tick between lookups asks Kalshi nothing and proves nothing
+                    self._tick_ok()
             except Exception as ex:
-                log.exception("tick failed: %s", ex)
-                self.ledger.event("error", f"tick failed: {ex}")
+                self._tick_failed(ex)
             n += 1
             if n % 30 == 0:
                 self.ledger.commit()
+            if time.time() - self._last_prune > 3600:
+                self._last_prune = time.time()
+                self.ledger.prune(self._last_prune)
             halted = self.risk.halted_reason()
             # Wait until this window's and earlier windows' trades are settled and saved.
             unsaved = (self.position and self.position.trades) or any(p.trades for _, p in self.pending_settle)
             if halted and not unsaved:
                 log.warning("halting: %s", halted)
                 break
-            await self.wait_for_next_tick(max(0.0, self.cfg.poll_secs - (time.monotonic() - start)))
+            await self.wait_for_next_tick(max(0.0, self.poll_delay(time.time()) - (time.monotonic() - start)))
 
 
 async def amain() -> None:

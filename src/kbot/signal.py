@@ -26,6 +26,11 @@ def entry_edges(p_yes: float, q: Quote) -> Edges:
     return Edges(ey, en)
 
 
+def whole_contracts(dollars: float, price: float) -> int:
+    """How many whole contracts `dollars` buys. (`25 // 0.2` gives 124: float division drops one.)"""
+    return max(0, int(math.floor(dollars / price + 1e-9))) if price > 0 else 0
+
+
 def size_for(price: float, book_size: float, pos: Position, max_contracts: int, max_dollars: float) -> int:
     room_contracts = max_contracts - pos.contracts_bought
     room_dollars = max_dollars - pos.dollars_spent

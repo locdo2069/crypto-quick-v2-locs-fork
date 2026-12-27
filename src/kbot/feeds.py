@@ -108,6 +108,9 @@ class _CoinbaseHub:
     def _apply(self, raw: str | bytes) -> None:
         try:
             msg = json.loads(raw)
+            if msg.get("type") == "error":
+                log.warning("coinbase stream error: %s %s", msg.get("message", ""), msg.get("reason", ""))
+                return
             if msg.get("type") not in ("match", "last_match"):
                 return
             group = self._subs.get(msg.get("product_id"))
@@ -173,12 +176,20 @@ def completed_closes(rows: list, end: int) -> list[float]:
     The newest candle must be the one that ends at `end`. If Coinbase has not
     published it yet, return nothing so the caller retries instead of judging
     the previous quarter-hour and keeping that answer.
+
+    Coinbase leaves out quarter-hours without a trade. The price did not move in
+    those, so they repeat the close before them; "an hour ago" then stays 4 closes back.
     """
     closed = [row for row in rows if isinstance(row, list) and len(row) >= 5 and int(row[0]) + 900 <= end]
     closed.sort(key=lambda row: int(row[0]))
     if not closed or int(closed[-1][0]) + 900 < end:
         return []
-    return [float(row[4]) for row in closed]
+    closes = [float(closed[0][4])]
+    for before, row in zip(closed, closed[1:]):
+        missing = (int(row[0]) - int(before[0])) // 900 - 1
+        closes.extend([closes[-1]] * missing)
+        closes.append(float(row[4]))
+    return closes
 
 
 async def closes_15m_before(http: httpx.AsyncClient, open_ts: float, count: int = 40,

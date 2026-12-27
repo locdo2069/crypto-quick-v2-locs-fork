@@ -81,6 +81,7 @@ class Config:
     spot_product: str = "BTC-USD"  # Coinbase product for the coin behind `series`
     db_path: str = "kbot.sqlite3"
     poll_secs: float = 1.0
+    idle_poll_secs: float = 5.0  # trend/reversal: slower checks while no bet or bid can happen
     key_id: str | None = None
     private_key_path: str | None = None
     strategy: StrategyConfig = field(default_factory=StrategyConfig)
@@ -151,6 +152,7 @@ def from_env() -> Config:
         series=os.environ.get("SERIES", SERIES),
         spot_product=os.environ.get("SPOT_PRODUCT", "BTC-USD"),
         poll_secs=_f("POLL_SECS", 1.0),
+        idle_poll_secs=_f("IDLE_POLL_SECS", 5.0),
         key_id=os.environ.get("KALSHI_KEY_ID") or None,
         private_key_path=os.environ.get("KALSHI_PRIVATE_KEY_PATH") or None,
         strategy=s,

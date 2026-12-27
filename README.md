@@ -18,7 +18,7 @@ on a reversal: after a big rise it buys "no" (price ends lower), after a big fal
 
 ## Do I need a Kalshi account or API key?
 
-No. Everything it needs is public. Without a key it reads Kalshi prices about once a second instead of through
+No. Everything it needs is public. Without a key it reads Kalshi prices up to once a second instead of through
 Kalshi's live price stream, which is the only difference. (If you do have a key, `src/kbot/keys.py` explains
 where it looks for one; even then it only ever sends read requests.)
 
@@ -55,6 +55,9 @@ The bot's window prints each check, bid, fill and settlement, with the balance a
 
 prints won-lost and profit per coin, the total and the balance. Those numbers are the same ones the bot uses: only bets placed since `v2_balance.json`, with the fee included in open bets. Older rows still in the databases are not added in.
 
+`won 52%, needed 47% (+/- 9%)` compares the win rate with the one that breaks even at the prices paid. The last
+number is how much luck alone can move it, so a gap smaller than that doesn't show the rule works yet.
+
 ## Settings
 
 All in `settings.env`:
@@ -68,6 +71,7 @@ All in `settings.env`:
 | TREND_ENTRY_SECS | 180 | only bet in a market's first 3 minutes |
 | MAKER_WAIT_SECS | 180 | cancel a bid that hasn't filled after 3 minutes |
 | V2_BALANCE | 250 | starting pretend balance (used only the first time) |
+| IDLE_POLL_SECS | 5 | seconds between price checks while no bet or bid can happen (1 = always once a second) |
 | ENTRY | maker | join the best bid instead of buying at the ask |
 
 Past paper results don't promise future ones, and paper fills are easier than real ones.

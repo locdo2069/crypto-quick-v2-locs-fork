@@ -51,8 +51,11 @@ class Ledger:
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(SCHEMA)
-        # One signal row a second per coin grows forever; keep two days.
-        self.db.execute("DELETE FROM signals WHERE ts < ?", (time.time() - 2 * 86400,))
+        self.prune(time.time())
+
+    def prune(self, now: float) -> None:
+        """The signal log would grow forever; keep two days. Bets and results are never removed."""
+        self.db.execute("DELETE FROM signals WHERE ts < ?", (now - 2 * 86400,))
         self.db.commit()
 
     def signal(self, **row) -> None:
