@@ -189,7 +189,10 @@ async def closes_15m_before(http: httpx.AsyncClient, open_ts: float, count: int 
     r = await http.get(CANDLES_15M.replace("BTC-USD", product), params={
         "granularity": 900,
         "start": datetime.fromtimestamp(start, timezone.utc).isoformat(),
-        "end": datetime.fromtimestamp(end, timezone.utc).isoformat(),
+        # `end` equal to the boundary omits the candle that just closed for some
+        # products (HYPE did this). Ask through the next bucket; completed_closes
+        # throws that unfinished candle away.
+        "end": datetime.fromtimestamp(end + 900, timezone.utc).isoformat(),
     })
     r.raise_for_status()
     return completed_closes(r.json(), end)
