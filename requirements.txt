@@ -1,0 +1,5 @@
+httpx==0.29.0
+cryptography==51.0.1
+websockets==17.4
+tzdata==2026.6
+pytest==9.2.0

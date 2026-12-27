@@ -1,0 +1,165 @@
+"""Crypto Quick v2: the Crypto Quick rules (kbot.multi's Bot) on six coins, betting only from a paper balance.
+
+The balance starts at V2_BALANCE ($250) at the start time saved in v2_balance.json and is shared by all coins:
+
+    balance   = start + P&L of bets placed since the start
+    available = balance - cost of open bets placed since the start - cost of waiting bids
+
+Each bet is sized as in Crypto Quick (up to about $25), cut to the whole contracts `available` can pay for. If
+not even one contract fits, there is no bid (logged "balance") and the coin may try again later in the same entry
+window. Wins add, losses take away, nothing resets at midnight and there is no top-up. The balance is rebuilt from
+the coins' databases and the saved start, so a restart gives the same number. Paper only.
+
+    python -m kbot.v2bal     (run.bat / run.sh set the settings)
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+from . import config as config_mod
+from .bot import Bot
+from .models import OrderIntent
+from .multi import coin_config, parse_coins
+from .signal import maker_bid
+
+log = logging.getLogger("kbot.v2bal")
+
+STATE = "v2_balance.json"
+
+
+def load_start(path: str = STATE, amount: float = 250.0, now: float | None = None) -> tuple[float, float]:
+    """(start_ts, start_amount), saved on first use and never reset afterwards."""
+    p = Path(path)
+    if p.exists():
+        d = json.loads(p.read_text())
+        return float(d["start_ts"]), float(d["start_balance"])
+    start = time.time() if now is None else now
+    p.write_text(json.dumps({"start_ts": start, "start_balance": amount,
+                             "note": "Crypto Quick v2 paper balance; delete nothing here, it is the start of the count"}))
+    return start, amount
+
+
+class Wallet:
+    """One balance for all coins, recomputed from their databases plus the bids now waiting."""
+
+    def __init__(self, start_ts: float, start_amount: float) -> None:
+        self.start_ts, self.start_amount = start_ts, start_amount
+        self.bots: list[Bot] = []
+
+    def _db_sums(self) -> tuple[float, float]:
+        pnl = open_cost = 0.0
+        for b in self.bots:
+            db: sqlite3.Connection = b.ledger.db
+            new = "SELECT ticker FROM fills WHERE action='buy' GROUP BY ticker HAVING MIN(ts) >= ?"
+            pnl += db.execute(f"SELECT COALESCE(SUM(pnl),0) FROM settlements WHERE ticker IN ({new})",
+                              (self.start_ts,)).fetchone()[0]
+            open_cost += db.execute(
+                f"SELECT COALESCE(SUM(count*price + fee),0) FROM fills WHERE action='buy' AND ticker IN ({new}) "
+                "AND ticker NOT IN (SELECT ticker FROM settlements)", (self.start_ts,)).fetchone()[0]
+        return pnl, open_cost
+
+    def waiting(self) -> float:
+        return sum(b.resting[0].count * b.resting[0].price for b in self.bots if b.resting)
+
+    def balance(self) -> float:
+        return self.start_amount + self._db_sums()[0]
+
+    def available(self) -> float:
+        pnl, open_cost = self._db_sums()
+        return self.start_amount + pnl - open_cost - self.waiting()
+
+    def describe(self) -> str:
+        pnl, open_cost = self._db_sums()
+        w = self.waiting()
+        return (f"balance ${self.start_amount + pnl:.2f}, available ${self.start_amount + pnl - open_cost - w:.2f} "
+                f"(open ${open_cost:.2f}, waiting ${w:.2f})")
+
+
+class BalanceBot(Bot):
+    """Crypto Quick's Bot; the only change is that a new bid is cut to what the shared balance can pay for."""
+
+    def __init__(self, cfg, wallet: Wallet) -> None:
+        super().__init__(cfg)
+        self.wallet = wallet
+        wallet.bots.append(self)
+
+    async def _act(self, intent, quote, pos, fair_p, secs_left, now) -> None:
+        # Same conditions under which Bot._act would place a new maker bid (no await before it sets self.resting,
+        # so two coins can never spend the same money).
+        if (intent is not None and intent.action == "buy" and self.cfg.strategy.entry == "maker"
+                and not self.entry_done and not self.resting):
+            limit = maker_bid(intent.outcome, quote)
+            if limit and limit > 0:
+                avail = self.wallet.available()
+                afford = int(max(0.0, avail) // limit + 1e-9)
+                if afford < 1:
+                    if getattr(self, "_balance_logged", None) != intent.ticker:
+                        self._balance_logged = intent.ticker
+                        log.info("%sbalance: no bid for %s %s @ %.2f, only $%.2f available", self.tag,
+                                 intent.ticker, intent.outcome, limit, avail)
+                        self.ledger.event("info", f"balance: no bid {intent.ticker} {intent.outcome} @ {limit:.2f}, "
+                                                  f"available {avail:.2f}")
+                    # Bot._act would also check a fill on an old bid first; there is none (not self.resting).
+                    return
+                want = int(min(intent.count, self.cfg.risk.max_dollars_per_window // limit))
+                if afford < want:
+                    log.info("%sbalance: bid for %s cut from %d to %d contracts, $%.2f available", self.tag,
+                             intent.ticker, want, afford, avail)
+                    self.ledger.event("info", f"balance: {intent.ticker} cut {want} -> {afford}, available {avail:.2f}")
+                    intent = OrderIntent(intent.ticker, intent.outcome, intent.action, afford, intent.price, intent.reason)
+        await super()._act(intent, quote, pos, fair_p, secs_left, now)
+
+    async def check_settlements(self, now: float) -> None:
+        before = len(self.pending_settle)
+        await super().check_settlements(now)
+        if len(self.pending_settle) < before:
+            log.info("%sv2 %s", self.tag, self.wallet.describe())
+
+
+def build(base: config_mod.Config, coins: list[tuple[str, float]], wallet: Wallet) -> list[Bot]:
+    if base.mode != "paper":
+        raise SystemExit("kbot.v2bal runs in paper mode only")
+    bots = []
+    for coin, usd in coins:
+        b = BalanceBot(coin_config(base, coin, usd), wallet)
+        b.tag = f"{coin} "
+        bots.append(b)
+    return bots
+
+
+async def amain() -> None:
+    base = config_mod.from_env()
+    coins = parse_coins(os.environ.get("COINS", ""))
+    start_ts, amount = load_start(STATE, float(os.environ.get("V2_BALANCE", "250")))
+    wallet = Wallet(start_ts, amount)
+    bots = build(base, coins, wallet)
+    log.info("crypto quick v2 (PAPER): Crypto Quick's rules on %d coins (%s), betting only from a shared balance "
+             "that started at $%.2f on %s; %s. Records %s", len(bots),
+             ", ".join(f"{c}" + (f" ${u:g}" if u else "") for c, u in coins), amount,
+             time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_ts)), wallet.describe(),
+             ", ".join(b.cfg.db_path for b in bots))
+
+    async def one(i: int, b: Bot) -> None:
+        await asyncio.sleep(i * 0.13)  # stagger the coins' requests
+        try:
+            await b.run()
+        finally:
+            await b.close()
+
+    await asyncio.gather(*(one(i, b) for i, b in enumerate(bots)), return_exceptions=True)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    asyncio.run(amain())
+
+
+if __name__ == "__main__":
+    main()
