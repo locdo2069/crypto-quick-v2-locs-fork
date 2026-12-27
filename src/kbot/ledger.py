@@ -112,6 +112,13 @@ class Ledger:
         self.db.execute("INSERT INTO events VALUES (?,?,?)", (time.time(), level, message))
         self.db.commit()
 
+    def open_fills(self) -> list[tuple]:
+        """Buys and sells whose market has not been settled yet, oldest first."""
+        return self.db.execute(
+            "SELECT ticker, outcome, action, count, price, fee FROM fills "
+            "WHERE ticker NOT IN (SELECT ticker FROM settlements) ORDER BY ts, rowid"
+        ).fetchall()
+
     def commit(self) -> None:
         self.db.commit()
 

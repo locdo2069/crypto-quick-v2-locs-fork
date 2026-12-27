@@ -177,7 +177,10 @@ def decide_trend(
     size = q.yes_ask_size if prev_result == "yes" else q.no_ask_size
     if ask is None or not (cfg.min_price <= ask <= cfg.max_price):
         return None
-    n = size_for(ask, size, pos, max_contracts, max_dollars)
+    # A maker bid rests at our bid; the size shown at the ask is someone else's
+    # order and must not shrink the bet. Taker orders still cannot exceed it.
+    shown = float(max_contracts) if cfg.entry == "maker" else size
+    n = size_for(ask, shown, pos, max_contracts, max_dollars)
     if n <= 0:
         return None
     return OrderIntent(pos.ticker, prev_result, "buy", n, ask, reason or f"trend: last window {prev_result}")

@@ -9,7 +9,9 @@ import pytest
 import kbot.bot as bot_mod
 from kbot import config as config_mod
 from kbot import v2bal
+from kbot.config import StrategyConfig
 from kbot.models import Market, OrderIntent, Quote
+from kbot.signal import decide_trend
 
 
 @pytest.fixture
@@ -142,3 +144,98 @@ def test_empty_book_does_not_burn_the_entry_then_a_bid_rests(env):
     assert b.entry_done and b.resting is not None
     assert b.resting[0].count == 48 and b.resting[0].price == pytest.approx(0.48)
     assert w.available() == pytest.approx(250 - 48 * 0.48)
+
+
+def test_thin_ask_does_not_shrink_a_maker_bid():
+    maker = StrategyConfig(mode="reversal", entry="maker", min_price=0.15, max_price=0.54,
+                           trend_entry_secs=180, skip_last_secs=20)
+    taker = StrategyConfig(mode="reversal", entry="taker", min_price=0.15, max_price=0.54,
+                           trend_entry_secs=180, skip_last_secs=20)
+    # NO ask is 0.52, but only 2 contracts are offered. A maker bid does not take those.
+    q = Quote(yes_bid=0.48, yes_bid_size=2, no_bid=0.47, no_bid_size=2, ts=time.time())
+    pos = bot_mod.Position(ticker="T")
+    intent = decide_trend("no", q, pos, 30, 800, maker, 170, 25)
+    assert intent is not None and intent.count == 48
+    small = decide_trend("no", q, pos, 30, 800, taker, 170, 25)
+    assert small is not None and small.count == 2
+
+
+def test_bid_outside_the_price_band_is_not_rested(env):
+    now = time.time()
+    w, (b,) = make(start=now - 10)
+    ticker = "KXDOGE15M-26DEC262245-45"
+    window(b, ticker, now)
+    # NO ask is 0.30 (in band). The NO bid is 0.05, which is not a 15c-54c contract.
+    q = Quote(yes_bid=0.70, yes_bid_size=100, no_bid=0.05, no_bid_size=100, ts=now)
+    asyncio.run(b._act(OrderIntent(ticker, "no", "buy", 48, 0.30, "r"), q, b.position, None, 800, now))
+    assert b.resting is None and not b.entry_done
+    assert w.available() == pytest.approx(250)
+
+
+def test_short_candle_history_does_not_lock_the_window(env, monkeypatch):
+    now = time.time()
+    _, (b,) = make(start=now - 10)
+    window(b, "KXDOGE15M-26DEC262245-45", now)
+    b._last_prev_check = 0
+
+    async def short(*_a, **_k):
+        return [0.1, 0.1]
+
+    monkeypatch.setattr(bot_mod, "closes_15m_before", short)
+    asyncio.run(b.update_reversal_side(now, book()))
+    assert b.prev_result is None
+
+
+def test_no_spot_still_fills_a_resting_bid(env):
+    now = time.time()
+    _, (b,) = make(start=now - 30)
+    ticker = "KXDOGE15M-26DEC262245-45"
+    bid(b, ticker, now)
+    assert b.resting is not None
+
+    async def no_spot():
+        return None
+
+    async def filled_book(_ticker, _now):
+        return book(no_bid=0.40, yes_bid=0.52)
+
+    async def noop(*_a, **_k):
+        return None
+
+    b.spot.poll = no_spot
+    b.get_quote = filled_book
+    b.refresh_market = noop
+    b.check_settlements = noop
+    b.update_reversal_side = noop
+    asyncio.run(b.tick())
+    assert b.resting is None
+    assert b.position.count == 48
+
+
+def test_restart_settles_an_open_bet_and_does_not_buy_it_again(env):
+    now = time.time()
+    _, (a,) = make(start=now - 2000)
+    current = "KXDOGE15M-26DEC262245-45"
+    older = "KXDOGE15M-26DEC262230-30"
+    add_bet(a, current, now - 50, 48, 0.48)  # still this window
+    add_bet(a, older, now - 900, 10, 0.40)  # closed; Kalshi says the other side won
+    a.ledger.db.close()
+    w2, (a2,) = make()
+    a2.recover_unsettled()
+    assert {m.ticker for m, _ in a2.pending_settle} == {current, older}
+    a2._claim_current(Market(ticker=current, open_time=datetime.fromtimestamp(now - 40, timezone.utc),
+                             close_time=datetime.fromtimestamp(now + 860, timezone.utc), strike=0.1, status="active"))
+    assert [m.ticker for m, _ in a2.pending_settle] == [older]
+    assert a2.entry_done and a2.position.count == 48
+
+    async def result(_ticker):
+        return {"result": "yes", "expiration_value": "1"}
+
+    a2.kalshi.market = result
+    asyncio.run(a2.check_settlements(time.time()))
+    assert a2.pending_settle == []
+    # 10 no-contracts at 0.40 lose $4. The 48-contract bet is still open, so its $23.04 stays reserved.
+    assert w2.balance() == pytest.approx(246)
+    assert w2.available() == pytest.approx(246 - 23.04)
+    asyncio.run(a2._act(OrderIntent(current, "no", "buy", 48, 0.52, "r"), book(), a2.position, None, 800, now))
+    assert a2.resting is None and a2.position.count == 48

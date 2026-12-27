@@ -8,7 +8,8 @@ The balance starts at V2_BALANCE ($250) at the start time saved in v2_balance.js
 Each bet is sized as in Crypto Quick (up to about $25), cut to the whole contracts `available` can pay for. If
 not even one contract fits, there is no bid (logged "balance") and the coin may try again later in the same entry
 window. Wins add, losses take away, nothing resets at midnight and there is no top-up. The balance is rebuilt from
-the coins' databases and the saved start, so a restart gives the same number. Paper only.
+the coins' databases and the saved start, so a restart gives the same number. Open bets are reloaded and
+settled when Kalshi has a result, so a restart cannot spend that money twice or leave it open forever. Paper only.
 
     python -m kbot.v2bal     (run.bat / run.sh set the settings)
 """

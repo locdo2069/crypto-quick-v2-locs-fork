@@ -15,7 +15,7 @@ import os
 import random
 import signal as os_signal
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from . import config as config_mod
 from .config import Config
@@ -108,6 +108,7 @@ class Bot:
                 return
             m = min(markets, key=lambda x: x.close_time)
         self.market, self.position = m, Position(ticker=m.ticker)
+        self._claim_current(m)
         log.info("window %s closes %s target %s", m.ticker, m.close_time.isoformat(), m.strike)
 
     async def _backfill_strike(self, now: float) -> None:
@@ -125,6 +126,42 @@ class Bot:
         if fresh.strike is not None:
             self.market = dataclasses.replace(m, strike=fresh.strike)
             log.info("window %s target %s", m.ticker, fresh.strike)
+
+    def recover_unsettled(self) -> None:
+        """Reload paper fills that never received a result.
+
+        A restart used to forget them: the money stayed open forever, and the
+        same window could be bought again. They go back on the settle list,
+        unless this window is still open, in which case the position is restored.
+        """
+        if getattr(self, "_recovered", False):
+            return
+        self._recovered = True
+        grouped: dict[str, Position] = {}
+        for ticker, outcome, action, count, price, fee in self.ledger.open_fills():
+            pos = grouped.setdefault(ticker, Position(ticker=ticker))
+            pos.apply(Fill(ticker, outcome, action, float(count), float(price), float(fee or 0.0)))
+        now_dt = datetime.now(timezone.utc)
+        n = 0
+        for ticker, pos in grouped.items():
+            if pos.count <= 1e-9:
+                continue
+            self.pending_settle.append((Market(ticker, now_dt, now_dt, None, "recovered"), pos))
+            n += 1
+        if n:
+            log.info("%srecovering %d unsettled paper bet(s)", self.tag, n)
+
+    def _claim_current(self, m: Market) -> None:
+        kept: list[tuple[Market, Position]] = []
+        for pm, pp in self.pending_settle:
+            if pm.ticker == m.ticker:
+                self.position = pp
+                if pp.trades:
+                    self.entry_done = True
+                log.info("%srestored open paper position on %s (%s x%g)", self.tag, m.ticker, pp.outcome, pp.count)
+            else:
+                kept.append((pm, pp))
+        self.pending_settle = kept
 
     async def check_settlements(self, now: float) -> None:
         if not self.pending_settle or now - self._last_settle_check < 15:
@@ -177,6 +214,12 @@ class Bot:
                                              product=self.cfg.spot_product)
         except Exception as e:
             log.warning("15-minute candle lookup failed: %s", e)
+            return
+        if len(closes) < 26:
+            # A short or empty reply is a data miss, not "no move". Treating it
+            # as a finished check would skip the only entry this window.
+            log.warning("%s15-minute history for %s is only %d bars; trying again",
+                        self.tag, self.market.ticker, len(closes))
             return
         st = self.cfg.strategy
         side = reversal_side(closes, st.reversal_z, st.reversal_max_vol, st.reversal_usd)
@@ -322,15 +365,17 @@ class Bot:
         book_task = asyncio.create_task(self.get_quote(self.market.ticker, now))
         spot, quote = await spot_task, await book_task
         if spot is None:
+            # The reversal decision comes from candles, not this tick. Keep
+            # going so a resting bid can still fill and the entry is not skipped.
             log.warning("%sno spot price this tick", self.tag)
-            return
-        self.vol.update(spot.ts, spot.price)
-        self.swing.add(now, spot.price)
+        else:
+            self.vol.update(spot.ts, spot.price)
+            self.swing.add(now, spot.price)
 
         m, pos = self.market, self.position
         secs_left = m.close_time.timestamp() - now
         secs_since_open = now - m.open_time.timestamp()
-        if secs_left <= SETTLE_WINDOW_SECS:
+        if spot is not None and secs_left <= SETTLE_WINDOW_SECS:
             self.settle_prints.append(spot.price)
         self.maybe_crowd_snapshot(m, quote, secs_since_open, now)
         trend = self.cfg.strategy.mode in ("trend", "reversal")
@@ -341,13 +386,15 @@ class Bot:
         why = "reversal after big move" if self.cfg.strategy.mode == "reversal" else None
         if why and self.cfg.strategy.reversal_usd > 0:
             why += f" usd{self.cfg.strategy.reversal_usd:g}"
-        if m.strike is None or not self.vol.ready:
+        if spot is None or m.strike is None or not self.vol.ready:
             if trend:
                 intent = decide_trend(
                     self.prev_result, quote, pos, secs_since_open, secs_left, self.cfg.strategy,
                     self.cfg.risk.max_contracts_per_window, self.cfg.risk.max_dollars_per_window, why,
                 )
                 await self._act(intent, quote, pos, None, secs_left, now)
+            elif self.resting:
+                await self._check_resting(quote, pos, now)
             return
 
         obs_n = len(self.settle_prints)
@@ -410,7 +457,10 @@ class Bot:
         if one_shot and (self.entry_done or self.resting):
             return
         unsettled = sum(p.cost + p.fees for _, p in self.pending_settle)
-        blocked = self.risk.check(intent, pos, self.spot.age(now), time.time() - quote.ts, unsettled)
+        # Trend and reversal do not use the live spot price. A stale ticker
+        # must not block the entry; a stale book still does.
+        spot_age = 0.0 if one_shot else self.spot.age(now)
+        blocked = self.risk.check(intent, pos, spot_age, time.time() - quote.ts, unsettled)
         if blocked:
             log.info("blocked %s %s x%d @ %.3f: %s", intent.action, intent.outcome, intent.count, intent.price, blocked)
             return
@@ -421,6 +471,13 @@ class Bot:
                 # a few seconds into the window; keep trying until the entry period ends.
                 if limit is None or limit <= 0:
                     log.info("%sno bid to join for %s yet; trying again this window", self.tag, intent.outcome)
+                    return
+                band_lo, band_hi = self.cfg.strategy.min_price, self.cfg.strategy.max_price
+                if not (band_lo <= limit <= band_hi):
+                    if getattr(self, "_band_logged", None) != intent.ticker:
+                        self._band_logged = intent.ticker
+                        log.info("%sbid %.3f for %s is outside %.2f-%.2f; trying again this window",
+                                 self.tag, limit, intent.outcome, band_lo, band_hi)
                     return
                 n = int(min(intent.count, self.cfg.risk.max_dollars_per_window // limit))
                 if n <= 0:
@@ -449,6 +506,7 @@ class Bot:
 
     async def run(self) -> None:
         log.info("%sstarting in %s mode, %s strategy, against %s", self.tag, self.cfg.mode.upper(), self.cfg.strategy.mode, self.cfg.rest_base)
+        self.recover_unsettled()
         self.spot.start()
         # Spread several bots' requests apart instead of hitting Kalshi in lockstep.
         await asyncio.sleep(random.uniform(0, self.cfg.poll_secs))
